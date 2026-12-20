@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""ab-compare — compare iplists-update output against update-ipsets reference.
+Usage: ab-compare <ref-dir> <new-dir> [tolerance-pct]
+Compares entry SETS per feed/level (not bytes — ordering/headers differ).
+"""
+import os, re, sys
+
+def entries(path):
+    if not os.path.exists(path):
+        return None
+    out = set()
+    try:
+        fh = open(path)
+    except (PermissionError, OSError):
+        return out
+    for line in fh:
+        line = line.strip()
+        if line and not line.startswith("#"):
+            out.add(line if "/" in line else line + "/32")  # semantic normalize
+    return out
+
+def files(base):
+    return {f.rsplit(".", 1)[0]: f for f in os.listdir(base)
+            if f.endswith((".ipset", ".netset")) and os.path.isfile(os.path.join(base, f))}
+
+ref_dir, new_dir = sys.argv[1], sys.argv[2]
+tol = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+
+ref, new = files(ref_dir), files(new_dir)
+names = sorted(set(ref) | set(new))
+print(f"{'feed':28s} {'ref':>8s} {'new':>8s} {'only-ref':>9s} {'only-new':>9s} {'verdict'}")
+issues = 0
+for n in names:
+    r = entries(os.path.join(ref_dir, ref[n])) if n in ref else None
+    w = entries(os.path.join(new_dir, new[n])) if n in new else None
+    if r is None:
+        print(f"{n:28s} {'—':>8s} {len(w):>8d} {'—':>9s} {'—':>9s} NEW-ONLY")
+        continue
+    if w is None:
+        print(f"{n:28s} {len(r):>8d} {'—':>8s} {'—':>9s} {'—':>9s} MISSING-IN-NEW")
+        issues += 1
+        continue
+    only_r, only_w = len(r - w), len(w - r)
+    base_n = max(len(r), 1)
+    drift = 100.0 * max(only_r, only_w) / base_n
+    verdict = "MATCH" if r == w else ("WITHIN-TOL" if drift <= tol else "DIVERGES")
+    if verdict == "DIVERGES":
+        issues += 1
+    print(f"{n:28s} {len(r):>8d} {len(w):>8d} {only_r:>9d} {only_w:>9d} {verdict} ({drift:.2f}%)")
+sys.exit(1 if issues else 0)

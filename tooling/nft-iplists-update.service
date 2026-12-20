@@ -1,0 +1,17 @@
+[Unit]
+Description=Update FireHOL IP lists (update-ipsets) and import into nftables sets
+Documentation=https://iplists.firehol.org/
+# network must be up for downloads; nftables must be loaded for the import
+After=network-online.target nftables.service
+Wants=network-online.target
+# never run concurrently with a firehol (legacy) activation
+Conflicts=firehol.service
+
+[Service]
+Type=oneshot
+# refresh downloads; update-ipsets self-throttles per-list refresh frequencies,
+# so frequent invocation is cheap and respectful of upstream servers.
+# IPSETS_APPLY=0 in /etc/firehol/update-ipsets.conf keeps it off the kernel ipsets.
+ExecStart=/usr/sbin/update-ipsets -s
+# import processed lists into nft sets atomically; failure keeps previous data
+ExecStart=/usr/local/sbin/ipsets-to-nft

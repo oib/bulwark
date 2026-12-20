@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic FireHOL IP list refresh + nftables set import
+
+[Timer]
+# boot-time catch-up (after network settle) then hourly recheck; the updater
+# itself enforces per-list download frequencies, so this mostly no-ops.
+OnBootSec=5min
+OnUnitActiveSec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

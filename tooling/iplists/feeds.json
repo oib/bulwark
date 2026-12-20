@@ -1,0 +1,164 @@
+{
+  "comment": "Fleet feed registry for iplists-update \u2014 the replacement for update-ipsets (firehol-tools). Only live-value feeds are registered. Dead upstream (never re-add): ransomware_rw (discontinued), bambenek_c2 (HTTP/403), spamhaus_edrop (empty), sslbl (upstream empty since 2026-06-30); malc0de (service dead, 404/unresolvable, verified 2026-12-20); cleanmx_viruses (domain repurposed as casino spam site \u2014 CASINO-PAGE CONTENTS MUST NEVER ENTER A FIREWALL \u2014 verified 2026-12-20). Static-not-downloaded: abusive_vps (manual), ipip_country_* (frozen upstream 2025-12).",
+  "feeds": {
+    "blocklist_de": {
+      "url": "http://lists.blocklist.de/lists/all.txt",
+      "type": "ip",
+      "format": "plaintext",
+      "refresh_mins": 15,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "greensnow": {
+      "url": "http://blocklist.greensnow.co/greensnow.txt",
+      "type": "ip",
+      "format": "plaintext",
+      "refresh_mins": 30,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "feodo": {
+      "url": "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
+      "type": "ip",
+      "format": "plaintext",
+      "refresh_mins": 30,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "fullbogons": {
+      "url": "http://www.team-cymru.org/Services/Bogons/fullbogons-ipv4.txt",
+      "type": "net",
+      "format": "plaintext",
+      "refresh_mins": 1440,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "spamhaus_drop": {
+      "url": "http://www.spamhaus.org/drop/drop.txt",
+      "type": "net",
+      "format": "semicolon",
+      "refresh_mins": 720,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "dshield": {
+      "url": "https://feeds.dshield.org/block.txt",
+      "type": "net",
+      "format": "dshield",
+      "retention_windows": {
+        "1d": 1440,
+        "7d": 10080,
+        "30d": 43200
+      },
+      "refresh_mins": 60,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "bruteforceblocker": {
+      "url": "http://danger.rulez.sk/projects/bruteforceblocker/blist.php",
+      "type": "ip",
+      "format": "plaintext",
+      "refresh_mins": 180,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "ciarmy": {
+      "url": "http://cinsscore.com/list/ci-badguys.txt",
+      "type": "ip",
+      "format": "plaintext",
+      "refresh_mins": 180,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "myip": {
+      "url": "http://www.myip.ms/files/blacklist/csf/latest_blacklist.txt",
+      "type": "ip",
+      "format": "plaintext",
+      "refresh_mins": 1440,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "blocklist_net_ua": {
+      "url": "https://blocklist.net.ua/blocklist.csv",
+      "type": "ip",
+      "format": "semicolon",
+      "refresh_mins": 60,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "cybercrime": {
+      "url": "http://cybercrime-tracker.net/fuckerz.php",
+      "type": "ip",
+      "format": "extract-ipv4",
+      "refresh_mins": 720,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "iblocklist_spyware": {
+      "url": "http://list.iblocklist.com/?list=llvtlsjyoyiczbkjsxpf&fileformat=p2p&archiveformat=gz",
+      "type": "net",
+      "format": "p2p-gz",
+      "refresh_mins": 720,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "iblocklist_webexploit": {
+      "url": "http://list.iblocklist.com/?list=ghlzqtqxnzctvvajwwag&fileformat=p2p&archiveformat=gz",
+      "type": "ip",
+      "format": "p2p-gz",
+      "refresh_mins": 720,
+      "status": "accepted",
+      "evidence": "measured coverage of real fleet attacker populations (Dec 2026) or structural necessity (fullbogons)"
+    },
+    "bds_atif": {
+      "url": "https://binarydefense.com/banlist.txt",
+      "type": "ip",
+      "format": "plaintext",
+      "refresh_mins": 1440,
+      "status": "experimental",
+      "member_of_no_level": true,
+      "archive": true,
+      "evidence": "historical coverage 0.0% of edgehost's 318-IP ban population (20 Dec 2026) \u2014 retrospective only; prospective value untested, under shadow observation",
+      "note": "NEVER add to any level without positive prospective evidence; download+archive only"
+    }
+  },
+  "levels": {
+    "firehol_level1": [
+      "dshield",
+      "feodo",
+      "fullbogons",
+      "spamhaus_drop"
+    ],
+    "firehol_level2": [
+      "blocklist_de",
+      "dshield_1d",
+      "greensnow"
+    ],
+    "firehol_level3": [
+      "bruteforceblocker",
+      "ciarmy",
+      "dshield_30d",
+      "myip"
+    ],
+    "firehol_level4": [
+      "blocklist_net_ua",
+      "cybercrime",
+      "iblocklist_spyware",
+      "iblocklist_webexploit"
+    ]
+  },
+  "status_definitions": {
+    "accepted": "demonstrated operational value against measured fleet attacker populations",
+    "experimental": "unproven \u2014 download+archive only, never enforced, undergoing prospective observation",
+    "rejected": "demonstrated poor quality, dead upstream, or malicious/hijacked source \u2014 never fetch",
+    "unproven": "insufficient evidence either way \u2014 not yet measured"
+  },
+  "rejected": {
+    "ransomware_rw": "dead upstream \u2014 service discontinued",
+    "bambenek_c2": "dead upstream \u2014 HTTP/403",
+    "spamhaus_edrop": "dead upstream \u2014 empty conversion",
+    "sslbl": "dead-in-practice \u2014 upstream empty since 2026-06-30",
+    "malc0de": "dead upstream \u2014 service gone (404/unresolvable)",
+    "cleanmx_viruses": "REJECTED-HOSTILE \u2014 domain repurposed as casino spam; content hijack risk"
+  }
+}

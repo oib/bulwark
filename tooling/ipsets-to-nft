@@ -1,0 +1,90 @@
+#!/bin/bash
+# ipsets-to-nft — bridge layer: load update-ipsets output files into native
+# nftables interval sets, atomically, without touching unrelated rules.
+#
+# Reads /etc/firehol/ipsets/<name>.netset (CIDR networks) or .ipset (plain
+# addresses) and replaces the content of nft set <name> in the configured
+# table in ONE nft batch (= one atomic kernel transaction: flush + repopulate).
+# Keeps the previous dataset if the file is missing, unreadable, or empty.
+#
+# Usage: ipsets-to-nft [name ...]   (default: the 9 edgehost production blacklist sets)
+#
+# PER-HOST CONFIGURATION (fleet conversions after edgehost):
+#   NFT_TABLE env var — target table, default "inet firehol" (edgehost's legacy
+#   name). New conversions name tables neutrally, e.g. NFT_TABLE="inet hostfw".
+#   Set it in a systemd drop-in for nft-iplists-update.service and in
+#   nftables.service.d/iplists-import.conf — do NOT edit this script per host.
+#   NFT_SETS env var — space-separated set names overriding the edgehost default
+#   selection (e.g. when adding blocklist_de or dropping country sets).
+# Exit:  0 if all requested sets loaded (or were already current), 1 on error.
+
+set -euo pipefail
+
+BASE=/etc/firehol/ipsets
+TABLE="${NFT_TABLE:-inet firehol}"
+if [ -n "${NFT_SETS:-}" ]; then
+    # shellcheck disable=SC2206 # intentional word-split of space-separated list
+    SETS=($NFT_SETS)
+else
+    SETS=(firehol_level1 firehol_level2 firehol_level3 firehol_level4 abusive_vps \
+          ipip_country_vn ipip_country_id ipip_country_bd ipip_country_uz)
+fi
+if [ $# -gt 0 ]; then SETS=("$@"); fi
+
+log() { logger -t ipsets-to-nft -p daemon.info -- "$*" 2>/dev/null || true; echo "$*"; }
+err() { logger -t ipsets-to-nft -p daemon.err -- "$*" 2>/dev/null || true; echo "ERROR: $*" >&2; }
+
+rc=0
+for name in "${SETS[@]}"; do
+    src=""
+    # update-ipsets writes <name>.{netset,ipset} under BASE, except ipip.net
+    # country/continent lists which live in the ipip_country/ subdirectory
+    # (as referenced by firehol.conf's country loop).
+    for cand in "${BASE}/${name}.netset" "${BASE}/${name}.ipset" \
+                "${BASE}/ipip_country/${name}.netset" "${BASE}/ipip_country/${name}.ipset"; do
+        [ -s "$cand" ] && src="$cand" && break
+    done
+    if [ -z "$src" ]; then
+        err "$name: no non-empty .netset/.ipset file — keeping previous nft set content"
+        rc=1
+        continue
+    fi
+
+    work=$(mktemp /tmp/nftset-${name}.XXXXXX)
+    count=$(grep -vcE '^\s*#|^\s*$' "$src" || true)
+    if [ "$count" -eq 0 ]; then
+        err "$name: $src has no entries — keeping previous nft set content"
+        rm -f "$work"
+        rc=1
+        continue
+    fi
+
+    # build one atomic batch: flush + repopulate.
+    # element lists are comma-separated CIDRs/addresses, chunked to keep
+    # individual lines manageable; the whole file is still a single transaction.
+    {
+        echo "flush set $TABLE $name"
+        grep -vE '^\s*#|^\s*$' "$src" | awk -v n="$name" -v t="$TABLE" '
+            BEGIN { chunk=4000; c=0 }
+            {
+                if (c % chunk == 0) {
+                    if (c > 0) printf " }\n"
+                    printf "add element %s %s { ", t, n
+                } else printf ", "
+                printf "%s", $1
+                c++
+            }
+            END { if (c > 0) printf " }\n" }
+        '
+    } > "$work"
+
+    if out=$(nft -f "$work" 2>&1); then
+        loaded=$(nft list set $TABLE $name 2>/dev/null | grep -cE '^\s+[0-9]' || true)
+        log "$name: loaded atomically from $(basename "$src") — $count source entries, set now present (elements lines: $loaded)"
+    else
+        err "$name: nft load failed — previous content kept. nft said: $out"
+        rc=1
+    fi
+    rm -f "$work"
+done
+exit $rc

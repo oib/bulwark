@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""iplists-update — fleet-owned replacement for update-ipsets (firehol-tools).
+
+Downloads registered IP blacklist feeds, normalizes them (stdlib ipaddress —
+no iprange dependency), maintains retention-window derivatives, merges level
+composites, and writes output files byte-layout-compatible with the existing
+ipsets-to-nft importer (<name>.ipset / <name>.netset under the base dir).
+
+Safety model:
+  - empty fetch never overwrites a non-empty previous file
+  - shrink guard: a feed collapsing below SHRINK_RATIO of its previous size
+    keeps the previous file and is flagged (upstream breakage protection)
+  - all writes atomic (tmp + rename)
+  - per-run JSON status for health monitoring — judge by THIS, not file state
+"""
+import argparse, gzip, io, ipaddress, json, os, re, socket, sys, tempfile, time
+import urllib.request
+import xml.etree.ElementTree as ET
+
+SHRINK_RATIO = 0.5
+EXPAND_RATIO = 3.0      # sudden growth beyond this × previous is quarantined
+EXPAND_MIN_ADD = 10000  # ... when also adding at least this many entries
+SHRINK_MIN_PREV = 100
+FETCH_TIMEOUT = 60
+MAX_RANGE_EXPANSION = 65536
+IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+
+def log(msg):
+    print(f"iplists-update: {msg}", file=sys.stderr)
+
+class NotModified(Exception):
+    pass
+
+def fetch(url, since_epoch=None):
+    headers = {"User-Agent": "iplists-update/1.0"}
+    if since_epoch:
+        headers["If-Modified-Since"] = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(since_epoch))
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:
+            data = r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            raise NotModified()
+        raise
+    if url.endswith("gz") or data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return data.decode("utf-8", errors="replace")
+
+# ---- format parsers: raw text -> iterable of ip/network/range tokens ----
+
+def parse_plaintext(text):
+    for line in text.splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            yield line.split()[0]
+
+def parse_semicolon(text):
+    for line in text.splitlines():
+        line = line.split(";")[0].strip()
+        if line and not line.startswith("#"):
+            yield line.split()[0]
+
+def parse_dshield(text):
+    """TSV: start-ip end-ip netmask-bits attacks name country email"""
+    for line in text.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        parts = line.split("\t") if "\t" in line else line.split()
+        if len(parts) >= 2 and IPV4_RE.match(parts[0] or ""):
+            yield f"{parts[0]}-{parts[1]}"
+
+def parse_p2p(text):
+    """lines like 'label:1.2.3.4-5.6.7.8' or plain cidrs"""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" in line and "-" in line:
+            rng = line.rsplit(":", 1)[1].strip()
+            yield rng
+        elif "-" in line:
+            yield line
+        elif IPV4_RE.match(line):
+            yield line
+
+def parse_extract_ipv4(text):
+    yield from IPV4_RE.findall(text)
+
+def parse_csv_first_column(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            yield line.split(",")[0].strip()
+
+def parse_xml_cleanmx(text):
+    # clean-mx XML has <entry><ip>1.2.3.4</ip>... structure; fall back to regex
+    try:
+        root = ET.fromstring(text)
+        ips = [e.text.strip() for e in root.iter("ip") if e.text and IPV4_RE.match(e.text.strip())]
+        if ips:
+            yield from ips
+            return
+    except ET.ParseError:
+        pass
+    yield from IPV4_RE.findall(text)
+
+PARSERS = {
+    "plaintext": parse_plaintext,
+    "semicolon": parse_semicolon,
+    "dshield": parse_dshield,
+    "p2p-gz": parse_p2p,
+    "extract-ipv4": parse_extract_ipv4,
+    "csv-first-column": parse_csv_first_column,
+    "xml-cleanmx": parse_xml_cleanmx,
+}
+
+# ---- normalization ----
+
+def tokens_to_networks(tokens, expand_ranges, errors):
+    """Parse tokens (ip / cidr / start-end) into a set of ip_networks."""
+    nets = set()
+    for tok in tokens:
+        tok = tok.strip().strip(",")
+        if not tok:
+            continue
+        try:
+            if "-" in tok and IPV4_RE.search(tok):
+                start_s, end_s = tok.split("-", 1)
+                start, end = ipaddress.IPv4Address(start_s.strip()), ipaddress.IPv4Address(end_s.strip())
+                size = int(end) - int(start) + 1
+                if expand_ranges and size <= MAX_RANGE_EXPANSION:
+                    cur = int(start)
+                    while cur <= int(end):
+                        nets.add(ipaddress.IPv4Network(f"{ipaddress.IPv4Address(cur)}/32"))
+                        cur += 1
+                else:
+                    if expand_ranges and size > MAX_RANGE_EXPANSION:
+                        errors.append(f"range {tok} too large ({size} ips) — kept as CIDRs")
+                    nets.update(ipaddress.summarize_address_range(start, end))
+            elif "/" in tok:
+                nets.add(ipaddress.IPv4Network(tok, strict=False))
+            elif IPV4_RE.match(tok):
+                nets.add(ipaddress.IPv4Network(f"{tok}/32"))
+        except (ValueError, ipaddress.AddressValueError):
+            continue
+    return nets
+
+def collapse(nets):
+    return sorted(ipaddress.collapse_addresses(nets), key=lambda n: (int(n.network_address), n.prefixlen))
+
+def fmt_entries(nets, out_type):
+    # firehol convention: single addresses are written as bare IPs (no /32)
+    # even in netset files; networks keep CIDR notation
+    if out_type == "ip":
+        return [str(n.network_address) for n in nets]
+    return [str(n.network_address) if n.prefixlen == 32 else str(n) for n in nets]
+
+# ---- io ----
+
+def atomic_write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        f.write(content)
+    os.rename(tmp, path)
+
+def read_entries(path):
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                out.append(line)
+    return out
+
+def write_output(base, name, out_type, entries, url):
+    ext = "netset" if out_type == "net" else "ipset"
+    header = (f"#\n# {name}\n#\n# ipv4 hash:{'net' if out_type=='net' else 'ip'} ipset\n#\n"
+              f"# source: {url}\n# generated by iplists-update {time.strftime('%Y-%m-%d %H:%M:%S %z')}\n#\n")
+    atomic_write(os.path.join(base, f"{name}.{ext}"), header + "\n".join(entries) + "\n")
+    return ext
+
+def out_path(base, name, out_type):
+    ext = "netset" if out_type == "net" else "ipset"
+    return os.path.join(base, f"{name}.{ext}")
+
+# ---- main ----
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--registry", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "feeds.json"))
+    ap.add_argument("--active", default="/etc/iplists/active.json", help="host activation config")
+    ap.add_argument("--base-dir", default="/etc/firehol/ipsets")
+    ap.add_argument("--state-dir", default=None, help="retention state (default <base>/iplists-state)")
+    ap.add_argument("--status-file", default=None)
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--offline", action="store_true", help="reuse existing .source files, no fetching")
+    args = ap.parse_args()
+
+    base = args.base_dir
+    state_dir = args.state_dir or os.path.join(base, "iplists-state")
+    os.makedirs(state_dir, exist_ok=True)
+
+    reg = json.load(open(args.registry))
+    feeds_reg, levels = reg["feeds"], reg.get("levels", {})
+
+    if os.path.exists(args.active):
+        active = json.load(open(args.active))
+        active_feeds = [f for f in active.get("feeds", []) if f in feeds_reg]
+        active_levels = {l: c for l, c in levels.items() if l in active.get("levels", [])}
+        # per-host composition overrides (e.g. edgehost's partial level1 pending decision)
+        for lname, comps in active.get("level_overrides", {}).items():
+            if lname in active.get("levels", []) or lname in levels:
+                active_levels[lname] = comps
+    else:
+        active_feeds = list(feeds_reg)
+        active_levels = levels
+
+    # feeds needed directly + as level components (incl. retention derivatives)
+    needed = set(active_feeds)
+    for comps in active_levels.values():
+        for c in comps:
+            base_feed = re.sub(r"_\d+d$", "", c)
+            needed.add(base_feed)
+
+    status = {"ts": int(time.time()), "feeds": {}, "levels": {}, "errors": []}
+    overall_rc = 0
+
+    results = {}   # name -> list of entry strings (post-normalization)
+    types = {}     # name -> ip/net
+
+    for name in sorted(needed):
+        spec = feeds_reg.get(name)
+        if not spec:
+            status["errors"].append(f"{name}: not in registry")
+            continue
+        fstat = {"ok": False}
+        errors = []
+        # throttle: if the output file is fresher than refresh_mins, reuse it —
+        # upstream politeness parity with update-ipsets' per-list frequencies
+        refresh_s = spec.get("refresh_mins", 60) * 60
+        prev_path = out_path(base, name, spec["type"])
+        try:
+            age = time.time() - os.path.getmtime(prev_path)
+        except OSError:
+            age = None
+        if age is not None and age < refresh_s and not args.offline:
+            prev = read_entries(prev_path)
+            if prev:
+                results[name], types[name] = prev, spec["type"]
+                status["feeds"][name] = {"ok": True, "entries": len(prev), "throttled": True,
+                                         "age_s": int(age)}
+                # retention derivatives of throttled feeds are not regenerated,
+                # but existing derivative files must still feed level merges
+                for suffix in (spec.get("retention_windows") or {}):
+                    dname = f"{name}_{suffix}"
+                    dprev = read_entries(out_path(base, dname, "net"))
+                    if dprev:
+                        results[dname], types[dname] = dprev, "net"
+                continue
+        try:
+            src_path = os.path.join(base, f"{name}.source")
+            if args.offline and os.path.exists(src_path):
+                raw = open(src_path, encoding="utf-8", errors="replace").read()
+            else:
+                since = os.path.getmtime(src_path) if os.path.exists(src_path) else None
+                try:
+                    raw = fetch(spec["url"], since)
+                    atomic_write(src_path, raw)
+                except NotModified:
+                    raw = open(src_path, encoding="utf-8", errors="replace").read()
+                    fstat["not_modified"] = True
+            tokens = list(PARSERS[spec["format"]](raw))
+            expand = spec["type"] == "ip"
+            nets = tokens_to_networks(tokens, expand, errors)
+            if spec["type"] == "net":
+                nets = collapse(nets)
+            else:
+                nets = sorted(nets, key=lambda n: int(n.network_address))
+            entries = fmt_entries(nets, spec["type"])
+            fstat.update(fetched_bytes=len(raw), tokens=len(tokens), entries=len(entries))
+
+            prev_path = out_path(base, name, spec["type"])
+            prev = read_entries(prev_path)
+            fstat["previous_entries"] = len(prev)
+
+            write = True
+            if not entries:
+                write = False
+                fstat["guard"] = "empty-fetch — previous kept" if prev else "empty-fetch"
+            elif len(prev) >= SHRINK_MIN_PREV and len(entries) < SHRINK_RATIO * len(prev):
+                write = False
+                fstat["guard"] = f"shrink-guard: {len(entries)} < {SHRINK_RATIO}×{len(prev)} — previous kept"
+                overall_rc = 2
+            elif len(prev) >= SHRINK_MIN_PREV and len(entries) > EXPAND_RATIO * len(prev) and len(entries) - len(prev) >= EXPAND_MIN_ADD:
+                write = False
+                fstat["guard"] = f"expand-guard: {len(entries)} > {EXPAND_RATIO}×{len(prev)} — quarantined, previous kept"
+                overall_rc = 2
+            if write:
+                write_output(base, name, spec["type"], entries, spec["url"])
+                fstat["written"] = True
+            else:
+                entries = prev  # downstream (retention/levels) sees the kept truth
+                fstat["written"] = False
+                if prev and "guard" in fstat and "empty" in fstat["guard"]:
+                    pass  # stale-keeping is soft, not failure
+                elif not prev:
+                    overall_rc = 1
+
+            results[name] = entries
+            types[name] = spec["type"]
+            fstat["ok"] = bool(entries)
+            if spec.get("archive") and entries:
+                adir = os.path.join(state_dir, "archive", name)
+                os.makedirs(adir, exist_ok=True)
+                stamp = time.strftime("%Y%m%d")
+                apath = os.path.join(adir, f"{stamp}.set")
+                if not os.path.exists(apath):
+                    atomic_write(apath, "\n".join(entries) + "\n")
+            if errors:
+                fstat["parse_notes"] = errors[:3]
+        except Exception as e:
+            fstat["error"] = f"{type(e).__name__}: {e}"
+            prev = read_entries(out_path(base, name, spec["type"]))
+            if prev:
+                results[name], types[name] = prev, spec["type"]
+                fstat["stale_fallback"] = len(prev)
+            else:
+                overall_rc = 1
+        status["feeds"][name] = fstat
+
+        # retention derivatives
+        rw = (feeds_reg.get(name) or {}).get("retention_windows", {})
+        if rw and name in results:
+            st_path = os.path.join(state_dir, f"{name}.json")
+            store = {}
+            if os.path.exists(st_path):
+                try:
+                    store = json.load(open(st_path))
+                except Exception:
+                    store = {}
+            now = int(time.time())
+            for e in results[name]:
+                store[e] = now
+            maxwin = max(rw.values()) * 60
+            store = {k: v for k, v in store.items() if now - v <= maxwin}
+            atomic_write(st_path, json.dumps(store))
+            for suffix, mins in rw.items():
+                win = mins * 60
+                sel = [k for k, v in store.items() if now - v <= win]
+                nets = collapse({ipaddress.IPv4Network(x) for x in sel})
+                entries = fmt_entries(nets, "net")
+                dname = f"{name}_{suffix}"
+                write_output(base, dname, "net", entries, f"retention {suffix} of {name}")
+                results[dname], types[dname] = entries, "net"
+                status["feeds"][dname] = {"ok": True, "entries": len(entries), "retention_of": name}
+
+    # level merges — union of FINAL component outputs
+    for lname, comps in sorted(active_levels.items()):
+        allnets = set()
+        missing = []
+        for c in comps:
+            if c in results and results[c]:
+                for e in results[c]:
+                    try:
+                        allnets.add(ipaddress.IPv4Network(e) if "/" in e else ipaddress.IPv4Network(f"{e}/32"))
+                    except ValueError:
+                        pass
+            else:
+                missing.append(c)
+        entries = fmt_entries(collapse(allnets), "net")
+        lstat = {"entries": len(entries), "components": comps}
+        if missing:
+            lstat["missing_components"] = missing
+            overall_rc = max(overall_rc, 1)
+        if entries:
+            write_output(base, lname, "net", entries, "level merge of " + ",".join(comps))
+            lstat["written"] = True
+        else:
+            lstat["written"] = False
+            lstat["guard"] = "empty-merge — previous kept"
+        lstat["ok"] = bool(entries) and not missing
+        status["levels"][lname] = lstat
+        if not args.quiet:
+            log(f"{lname}: {len(entries)} entries ({len(comps)-len(missing)}/{len(comps)} components)")
+
+    status["rc"] = overall_rc
+    sf = args.status_file or os.path.join(base, "iplists-status.json")
+    atomic_write(sf, json.dumps(status, indent=1))
+    if not args.quiet:
+        ok = sum(1 for f in status["feeds"].values() if f.get("ok"))
+        log(f"done: {ok}/{len(status['feeds'])} feeds ok, rc={overall_rc}, status at {sf}")
+    sys.exit(overall_rc)
+
+if __name__ == "__main__":
+    main()
